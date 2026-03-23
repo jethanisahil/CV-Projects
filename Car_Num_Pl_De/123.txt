@@ -1,0 +1,513 @@
+from pathlib import Path
+import re
+import time
+
+import cv2
+import easyocr
+from ultralytics import YOLO
+
+
+MODEL_PATH = Path("weights") / "best.pt"
+WINDOW_NAME = "Real-Time Number Plate Detection"
+CAMERA_INDEX_CANDIDATES = [0, 1, 2]
+CONFIDENCE_THRESHOLD = 0.35
+OCR_MIN_SCORE = 0.25
+REOPEN_DELAY_SECONDS = 1.0
+
+
+def open_first_available_camera() -> tuple[cv2.VideoCapture | None, int | None]:
+    for idx in CAMERA_INDEX_CANDIDATES:
+        cap = cv2.VideoCapture(idx, cv2.CAP_DSHOW)
+        if cap.isOpened():
+            return cap, idx
+        cap.release()
+    return None, None
+
+
+def best_ocr_text(reader: easyocr.Reader, crop) -> str:
+    result = reader.readtext(crop)
+    text = ""
+    score = 0.0
+    for _, raw_text, raw_score in result:
+        clean = re.sub(r"[^A-Z0-9-]", "", raw_text.upper())
+        if clean and raw_score > score:
+            text = clean
+            score = raw_score
+    if score < OCR_MIN_SCORE:
+        return ""
+    return text
+
+
+def main() -> None:
+    if not MODEL_PATH.exists():
+        raise FileNotFoundError(f"Model not found: {MODEL_PATH.resolve()}")
+
+    print(f"[INFO] Loading model: {MODEL_PATH.resolve()}")
+    model = YOLO(str(MODEL_PATH))
+    print("[INFO] Loading OCR reader (easyocr)...")
+    reader = easyocr.Reader(["en"], gpu=False, verbose=False)
+
+    cap, cam_idx = open_first_available_camera()
+    if cap is None:
+        raise RuntimeError(
+            "No camera could be opened. Close apps using camera (Zoom/Teams/Browser) "
+            "or change CAMERA_INDEX_CANDIDATES."
+        )
+
+    print(f"[INFO] Camera opened on index: {cam_idx}")
+    prev_time = time.perf_counter()
+    read_fail_count = 0
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            read_fail_count += 1
+            print(f"[WARN] Frame read failed ({read_fail_count}). Reconnecting camera...")
+            cap.release()
+            time.sleep(REOPEN_DELAY_SECONDS)
+            cap, cam_idx = open_first_available_camera()
+            if cap is None:
+                print("[WARN] Camera unavailable. Retrying...")
+                continue
+            print(f"[INFO] Camera reconnected on index: {cam_idx}")
+            continue
+
+        read_fail_count = 0
+        results = model.predict(source=frame, conf=CONFIDENCE_THRESHOLD, verbose=False)
+        output = frame.copy()
+
+        boxes = results[0].boxes
+        if boxes is not None:
+            for box in boxes:
+                x1, y1, x2, y2 = box.xyxy[0].int().tolist()
+                x1 = max(0, x1)
+                y1 = max(0, y1)
+                x2 = min(frame.shape[1], x2)
+                y2 = min(frame.shape[0], y2)
+                if x2 <= x1 or y2 <= y1:
+                    continue
+
+                plate_crop = frame[y1:y2, x1:x2]
+                plate_text = best_ocr_text(reader, plate_crop)
+                conf = float(box.conf[0])
+
+                label = f"Plate {conf:.2f}"
+                if plate_text:
+                    label = f"{plate_text} | {conf:.2f}"
+
+                cv2.rectangle(output, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(
+                    output,
+                    label,
+                    (x1, max(20, y1 - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX,
+                    0.7,
+                    (0, 255, 0),
+                    2,
+                    cv2.LINE_AA,
+                )
+
+        now = time.perf_counter()
+        fps = 1.0 / max(now - prev_time, 1e-6)
+        prev_time = now
+        cv2.putText(
+            output,
+            f"FPS: {fps:.1f} | Press q to quit",
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.8,
+            (0, 255, 255),
+            2,
+            cv2.LINE_AA,
+        )
+
+        cv2.imshow(WINDOW_NAME, output)
+        if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+    cap.release()
+    cv2.destroyAllWindows()
+
+
+if __name__ == "__main__":
+    main()
+
+
+
+from __future__ import annotations
+
+from pathlib import Path
+import csv
+from datetime import datetime
+import re
+import time
+
+import cv2
+import easyocr
+from ultralytics import YOLO
+
+
+# Set to 0 for webcam, or a file like "passing_car.mp4"
+INPUT_SOURCE: int | str = "passing_car.mp4"
+
+VEHICLE_MODEL_CANDIDATES = [Path("weights") / "yolov8n.pt", Path("yolov8n.pt")]
+PLATE_MODEL_PATH = Path("weights") / "best.pt"
+
+SPEED_LIMIT_KMH = 60.0
+METERS_PER_PIXEL = 0.08  # Calibrate for your fixed highway camera.
+LOG_COOLDOWN_SECONDS = 8.0
+MAX_TRACK_DISTANCE_PX = 80.0
+MAX_TRACK_MISSES = 20
+MIN_MOTION_AREA = 1400
+OCR_MIN_SCORE = 0.25
+WINDOW_NAME = "Overspeed Detection"
+
+OUTPUT_DIR = Path("output")
+VIOLATION_DIR = OUTPUT_DIR / "violations"
+CSV_PATH = OUTPUT_DIR / "overspeed_records.csv"
+OUTPUT_VIDEO_PATH = OUTPUT_DIR / "annotated_overspeed.mp4"
+
+
+def ensure_outputs() -> None:
+    OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
+    VIOLATION_DIR.mkdir(parents=True, exist_ok=True)
+    if not CSV_PATH.exists():
+        with CSV_PATH.open("w", newline="", encoding="utf-8") as f:
+            writer = csv.writer(f)
+            writer.writerow(
+                [
+                    "timestamp",
+                    "track_id",
+                    "vehicle_type",
+                    "speed_kmh",
+                    "plate_text",
+                    "evidence_image",
+                ]
+            )
+
+
+def load_vehicle_model() -> YOLO | None:
+    for p in VEHICLE_MODEL_CANDIDATES:
+        if p.exists():
+            print(f"[INFO] Vehicle model loaded: {p.resolve()}")
+            return YOLO(str(p))
+    print("[WARN] No local vehicle model found. Using motion-based fallback detection.")
+    return None
+
+
+def load_plate_model() -> YOLO | None:
+    if PLATE_MODEL_PATH.exists():
+        print(f"[INFO] Plate model loaded: {PLATE_MODEL_PATH.resolve()}")
+        return YOLO(str(PLATE_MODEL_PATH))
+    print("[WARN] Plate model not found. Plate OCR will be skipped.")
+    return None
+
+
+def center(box: tuple[int, int, int, int]) -> tuple[float, float]:
+    x1, y1, x2, y2 = box
+    return ((x1 + x2) / 2.0, (y1 + y2) / 2.0)
+
+
+def dist(a: tuple[float, float], b: tuple[float, float]) -> float:
+    return ((a[0] - b[0]) ** 2 + (a[1] - b[1]) ** 2) ** 0.5
+
+
+def detect_with_motion(frame, bg_sub) -> list[dict]:
+    mask = bg_sub.apply(frame)
+    _, thresh = cv2.threshold(mask, 200, 255, cv2.THRESH_BINARY)
+    kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
+    clean = cv2.morphologyEx(thresh, cv2.MORPH_OPEN, kernel)
+    clean = cv2.morphologyEx(clean, cv2.MORPH_DILATE, kernel, iterations=2)
+
+    contours, _ = cv2.findContours(clean, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    detections: list[dict] = []
+    h, w = frame.shape[:2]
+    for cnt in contours:
+        area = cv2.contourArea(cnt)
+        if area < MIN_MOTION_AREA:
+            continue
+        x, y, bw, bh = cv2.boundingRect(cnt)
+        x1, y1 = max(0, x), max(0, y)
+        x2, y2 = min(w, x + bw), min(h, y + bh)
+        if x2 <= x1 or y2 <= y1:
+            continue
+        detections.append({"bbox": (x1, y1, x2, y2), "conf": 1.0, "type": "vehicle"})
+    return detections
+
+
+def detect_with_yolo(frame, vehicle_model: YOLO) -> list[dict]:
+    # COCO classes: bicycle, car, motorcycle, bus, truck
+    result = vehicle_model.track(
+        source=frame,
+        classes=[1, 2, 3, 5, 7],
+        conf=0.35,
+        persist=False,
+        verbose=False,
+    )[0]
+    detections: list[dict] = []
+    if result.boxes is None:
+        return detections
+
+    class_names = {1: "bicycle", 2: "car", 3: "motorcycle", 5: "bus", 7: "truck"}
+    for b in result.boxes:
+        x1, y1, x2, y2 = b.xyxy[0].int().tolist()
+        cls_id = int(b.cls.item())
+        detections.append(
+            {
+                "bbox": (x1, y1, x2, y2),
+                "conf": float(b.conf.item()),
+                "type": class_names.get(cls_id, "vehicle"),
+            }
+        )
+    return detections
+
+
+def update_tracks(
+    detections: list[dict],
+    tracks: dict[int, dict],
+    next_track_id: int,
+) -> tuple[list[dict], int]:
+    for t in tracks.values():
+        t["misses"] += 1
+
+    matched_track_ids: set[int] = set()
+    objects: list[dict] = []
+
+    for det in detections:
+        d_center = center(det["bbox"])
+        best_track = None
+        best_distance = float("inf")
+        for tid, tr in tracks.items():
+            if tid in matched_track_ids:
+                continue
+            td = dist(d_center, tr["center"])
+            if td < best_distance:
+                best_distance = td
+                best_track = tid
+
+        if best_track is not None and best_distance <= MAX_TRACK_DISTANCE_PX:
+            tid = best_track
+            tracks[tid]["center"] = d_center
+            tracks[tid]["bbox"] = det["bbox"]
+            tracks[tid]["misses"] = 0
+            tracks[tid]["type"] = det["type"]
+            tracks[tid]["conf"] = det["conf"]
+        else:
+            tid = next_track_id
+            next_track_id += 1
+            tracks[tid] = {
+                "center": d_center,
+                "bbox": det["bbox"],
+                "misses": 0,
+                "type": det["type"],
+                "conf": det["conf"],
+            }
+        matched_track_ids.add(tid)
+        objects.append({"track_id": tid, **tracks[tid]})
+
+    stale = [tid for tid, tr in tracks.items() if tr["misses"] > MAX_TRACK_MISSES]
+    for tid in stale:
+        tracks.pop(tid, None)
+
+    return objects, next_track_id
+
+
+def extract_plate_text(frame, vehicle_bbox, plate_model: YOLO | None, ocr_reader) -> str:
+    if plate_model is None or ocr_reader is None:
+        return ""
+
+    x1, y1, x2, y2 = vehicle_bbox
+    crop = frame[max(0, y1):max(y1 + 1, y2), max(0, x1):max(x1 + 1, x2)]
+    if crop.size == 0:
+        return ""
+
+    plate_result = plate_model.predict(source=crop, conf=0.35, verbose=False)[0]
+    if plate_result.boxes is None or len(plate_result.boxes) == 0:
+        return ""
+
+    best_idx = int(plate_result.boxes.conf.argmax().item())
+    pb = plate_result.boxes[best_idx]
+    px1, py1, px2, py2 = pb.xyxy[0].int().tolist()
+    px1 = max(0, px1)
+    py1 = max(0, py1)
+    px2 = min(crop.shape[1], px2)
+    py2 = min(crop.shape[0], py2)
+    plate_crop = crop[py1:py2, px1:px2]
+    if plate_crop.size == 0:
+        return ""
+
+    result = ocr_reader.readtext(plate_crop)
+    best_text = ""
+    best_score = 0.0
+    for _, txt, score in result:
+        cleaned = re.sub(r"[^A-Z0-9-]", "", txt.upper())
+        if cleaned and score > best_score:
+            best_text = cleaned
+            best_score = score
+    return best_text if best_score >= OCR_MIN_SCORE else ""
+
+
+def append_violation(track_id: int, vehicle_type: str, speed_kmh: float, plate_text: str, frame) -> str:
+    ts = datetime.now().strftime("%Y%m%d_%H%M%S")
+    image_path = VIOLATION_DIR / f"{ts}_id{track_id}_{vehicle_type}.jpg"
+    cv2.imwrite(str(image_path), frame)
+    with CSV_PATH.open("a", newline="", encoding="utf-8") as f:
+        writer = csv.writer(f)
+        writer.writerow(
+            [
+                datetime.now().isoformat(timespec="seconds"),
+                track_id,
+                vehicle_type,
+                f"{speed_kmh:.2f}",
+                plate_text,
+                str(image_path),
+            ]
+        )
+    return str(image_path)
+
+
+def main() -> None:
+    ensure_outputs()
+
+    vehicle_model = load_vehicle_model()
+    plate_model = load_plate_model()
+    ocr_reader = easyocr.Reader(["en"], gpu=False, verbose=False) if plate_model else None
+
+    cap = cv2.VideoCapture(INPUT_SOURCE)
+    if not cap.isOpened():
+        raise RuntimeError(f"Could not open source: {INPUT_SOURCE}")
+
+    is_video = isinstance(INPUT_SOURCE, str) and INPUT_SOURCE != "0"
+    source_fps = cap.get(cv2.CAP_PROP_FPS)
+    frame_fps = source_fps if source_fps and source_fps > 1 else 25.0
+
+    frame_w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    frame_h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+    writer = cv2.VideoWriter(
+        str(OUTPUT_VIDEO_PATH),
+        cv2.VideoWriter_fourcc(*"mp4v"),
+        frame_fps,
+        (frame_w, frame_h),
+    )
+
+    print(f"[INFO] Source opened: {INPUT_SOURCE}")
+    print(f"[INFO] Output video: {OUTPUT_VIDEO_PATH.resolve()}")
+    print(f"[INFO] Speed limit: {SPEED_LIMIT_KMH:.0f} km/h")
+
+    bg_sub = cv2.createBackgroundSubtractorMOG2(history=400, varThreshold=32, detectShadows=False)
+    tracks: dict[int, dict] = {}
+    next_track_id = 1
+    speed_state: dict[int, tuple[tuple[float, float], float]] = {}
+    last_logged: dict[int, float] = {}
+
+    wall_prev = time.perf_counter()
+    sim_time = 0.0
+
+    while True:
+        ret, frame = cap.read()
+        if not ret:
+            if is_video:
+                print("[INFO] End of video reached.")
+                break
+            print("[WARN] Camera frame read failed. Retrying...")
+            time.sleep(0.2)
+            continue
+
+        if vehicle_model is not None:
+            detections = detect_with_yolo(frame, vehicle_model)
+        else:
+            detections = detect_with_motion(frame, bg_sub)
+
+        tracked_objects, next_track_id = update_tracks(detections, tracks, next_track_id)
+        output = frame.copy()
+
+        if is_video:
+            sim_time += 1.0 / frame_fps
+            now_t = sim_time
+            dt_floor = 1.0 / frame_fps
+        else:
+            now_t = time.perf_counter()
+            dt_floor = 1e-6
+
+        for obj in tracked_objects:
+            track_id = obj["track_id"]
+            x1, y1, x2, y2 = obj["bbox"]
+            current_center = obj["center"]
+            vehicle_type = obj["type"]
+
+            speed_kmh = 0.0
+            if track_id in speed_state:
+                prev_center, prev_t = speed_state[track_id]
+                dt = max(now_t - prev_t, dt_floor)
+                px = dist(current_center, prev_center)
+                speed_kmh = ((px * METERS_PER_PIXEL) / dt) * 3.6
+            speed_state[track_id] = (current_center, now_t)
+
+            overspeed = speed_kmh > SPEED_LIMIT_KMH
+            color = (0, 0, 255) if overspeed else (0, 255, 0)
+
+            plate_text = ""
+            if overspeed:
+                plate_text = extract_plate_text(frame, (x1, y1, x2, y2), plate_model, ocr_reader)
+
+            label = f"ID {track_id} {vehicle_type} {speed_kmh:.1f} km/h"
+            if plate_text:
+                label = f"{label} | {plate_text}"
+
+            cv2.rectangle(output, (x1, y1), (x2, y2), color, 2)
+            cv2.putText(
+                output,
+                label,
+                (x1, max(20, y1 - 10)),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.6,
+                color,
+                2,
+                cv2.LINE_AA,
+            )
+
+            if overspeed:
+                now_real = time.time()
+                if now_real - last_logged.get(track_id, 0.0) >= LOG_COOLDOWN_SECONDS:
+                    evidence = append_violation(track_id, vehicle_type, speed_kmh, plate_text, output)
+                    last_logged[track_id] = now_real
+                    print(
+                        f"[ALERT] Overspeed ID={track_id} type={vehicle_type} "
+                        f"speed={speed_kmh:.1f} plate={plate_text or 'N/A'} file={evidence}"
+                    )
+
+        wall_now = time.perf_counter()
+        fps = 1.0 / max(wall_now - wall_prev, 1e-6)
+        wall_prev = wall_now
+        cv2.putText(
+            output,
+            f"FPS:{fps:.1f} Limit:{SPEED_LIMIT_KMH:.0f}km/h q=quit",
+            (10, 30),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.7,
+            (255, 255, 0),
+            2,
+            cv2.LINE_AA,
+        )
+
+        writer.write(output)
+        cv2.imshow(WINDOW_NAME, output)
+        if cv2.getWindowProperty(WINDOW_NAME, cv2.WND_PROP_VISIBLE) < 1:
+            break
+        if cv2.waitKey(1) & 0xFF == ord("q"):
+            break
+
+    cap.release()
+    writer.release()
+    cv2.destroyAllWindows()
+    print(f"[INFO] Saved annotated output: {OUTPUT_VIDEO_PATH.resolve()}")
+
+
+if __name__ == "__main__":
+    main()
+
+
+///It's Command torun  inside teriminal to check output 
+    python -u detect.py
